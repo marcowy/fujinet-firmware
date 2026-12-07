@@ -256,6 +256,17 @@ TEST_CASE("time and position do not wrap")
     }
 }
 
+TEST_CASE("audio retains fractional milliseconds and rewinds from a partially played gap")
+{
+    CassetteTrail tape;
+    start(tape);
+    tape.played_us(100, 1000499, 600);
+    tape.played_us(200, 1000600, 600);
+    CHECK(tape.cursor().time_us() == 2001099);
+    CHECK(tape.rewind_by(1, 1500000).time_us() == 2001099);
+    CHECK(tape.rewind_by(1).time_us() == 1000499);
+}
+
 TEST_CASE("a full trail keeps thinning itself and stays within its capacity")
 {
     constexpr size_t capacity = 8;

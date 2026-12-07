@@ -13,8 +13,11 @@ struct CassetteBoundary
     uint32_t offset;
     uint32_t time_ms;
     uint16_t baud;
+    uint16_t sub_ms = 0;
+
+    uint64_t time_us() const { return uint64_t{time_ms} * 1000 + sub_ms; }
 };
-static_assert(sizeof(CassetteBoundary) == 12, "a boundary is two words and a half word, padded");
+static_assert(sizeof(CassetteBoundary) == 12);
 
 // The boundaries the player has passed on the way to where the tape is now, so a rewind by seconds is
 // a lookup in memory and never a walk over the file.
@@ -44,7 +47,11 @@ public:
     void sync(uint32_t generation, size_t tape_offset);
 
     // The tape moved on to `offset`, passing a record of `duration_ms` and leaving the baud at `baud`.
-    void played(size_t offset, uint32_t duration_ms, unsigned short baud);
+    void played(size_t offset, uint32_t duration_ms, unsigned short baud)
+    {
+        played_us(offset, uint64_t{duration_ms} * 1000, baud);
+    }
+    void played_us(size_t offset, uint64_t duration_us, unsigned short baud);
 
     // The tape is back at its start.
     void restart();
@@ -53,7 +60,7 @@ public:
     // the tape when it has not played that long. Later boundaries are dropped. The trail keeps at most
     // `capacity` boundaries by thinning out the old ones, so the landing can be farther back than the
     // exact point, never nearer.
-    CassetteBoundary rewind_by(uint32_t seconds);
+    CassetteBoundary rewind_by(uint32_t seconds, uint64_t elapsed_since_boundary_us = 0);
 
     bool valid() const { return _valid; }
     size_t size() const { return _count; }

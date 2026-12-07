@@ -437,11 +437,8 @@ void systemBus::service()
             }
         }
 
-        if (_fujiDev->cassette()->is_active() == true) // handle cassette data traffic
-        {
-            _fujiDev->cassette()->sio_handle_cassette(); //
-            return;                                      // break!
-        }
+        if (_fujiDev->cassette()->is_active() && _fujiDev->cassette()->sio_handle_cassette())
+            return;
     }
 
     // Go process a command frame if the SIO CMD line is asserted

@@ -4,7 +4,7 @@ The Atari device set for `BUILD_ATARI`: every SIO device the firmware presents t
 built on the shared bases in [lib/device/](../).
 
 ## How it fits
-- Every class derives the `virtualDevice` of [lib/bus/sio/](../../bus/sio/) and implements
+- Each SIO device derives the `virtualDevice` of [lib/bus/sio/](../../bus/sio/) and implements
   `sio_status()` and `sio_process()`. Disk images come from [lib/media/atari/](../../media/atari/);
   printers use [lib/printer-emulator/](../../printer-emulator/).
 - `src/main.cpp` adds the Fuji, clock, PCLink, printer, modem and voice devices;
@@ -15,3 +15,21 @@ ESP: globbed by `src/CMakeLists.txt`; compiled only under `BUILD_ATARI`, except 
 and `cassetteFSKRead.cpp`, which have no guard; `cassetteFSK.cpp` and `cassetteFSKLoader.cpp` also need
 `ESP_PLATFORM`. PC: `FUJINET_TARGET=ATARI` lists every file; the cassette trail, rewind request, FSK
 read recovery and DSTATS logic have tests under [tests/](../../../tests/).
+
+## Cassette audio
+
+On Atari FujiNet boards with an SIO audio output, put `Tape.cas` and `Tape.wav` in the same SD or
+TNFS directory, then mount the CAS and load it as usual. The WAV starts at tape time zero and plays
+through SIO AUDIO IN. The firmware accepts mono PCM and the left channel of stereo PCM, at 8 or
+16 bits and 8–48 kHz. Keep leading silence when preparing the audio track.
+
+For an Altirra pair named `Tape.data.cas` and `Tape.audio.ogg`, convert the audio and keep the CAS
+filename. For a stereo dump of an original tape, use the same command with the dump as the input.
+
+```sh
+ffmpeg -i Tape.audio.ogg -af 'pan=mono|c0=c0' -ar 22050 -c:a pcm_u8 Tape.audio.wav
+```
+
+This works with FUJI CAS images that contain standard UART data or FSK. If the companion is missing
+or unsupported, the CAS loads without narration. The audio follows MOTOR in pulldown mode and
+seeks to the same record boundary as the CAS when rewound.

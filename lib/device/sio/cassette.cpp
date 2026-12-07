@@ -2,6 +2,7 @@
 
 #include "cassette.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "../../include/debug.h"
@@ -18,6 +19,7 @@
 
 #ifdef ESP_PLATFORM
 #include <esp_rom_gpio.h>
+#include <esp_timer.h>
 #include <driver/gpio.h>
 #include <driver/rmt_tx.h>
 #include <driver/rmt_encoder.h>
@@ -242,26 +244,50 @@ void sioCassette::stop_fsk_loader()
 
 void sioCassette::umount_cassette_file()
 {
-        stop_fsk_loader();
-        _rewind_request.discard();
-        ++_tape_generation;
-        unmount_turbo_loader();
-        Debug_println("CAS file closed.");
-        _mounted = false;
+    _mounted = false;
+    std::lock_guard lock(_cas_playback_mutex);
+#ifdef ESP_PLATFORM
+    _audio.unmount();
+#endif
+    stop_fsk_loader();
+#ifdef ESP_PLATFORM
+    _cached_cas.reset();
+#endif
+    _rewind_request.discard();
+    ++_tape_generation;
+    unmount_turbo_loader();
+    Debug_println("CAS file closed.");
 }
 
-void sioCassette::mount_cassette_file(fnFile *f, size_t fz)
+void sioCassette::mount_cassette_file(fnFile *f, size_t fz, fujiHost *host, const char *path)
 {
+    _mounted = false;
+    std::lock_guard lock(_cas_playback_mutex);
     stop_fsk_loader();
+#ifdef ESP_PLATFORM
+    _audio.unmount();
+    _cached_cas.reset();
+    _audio_gap_us = 0;
+#endif
     _rewind_request.discard();
     ++_tape_generation;
     tape_offset = 0;
+    _at_audio_end = false;
     if (cassetteMode == cassette_mode_t::playback)
     {
         Debug_printf("Cassette image filesize = %u\n", (unsigned)fz);
         _file = f;
         filesize = fz;
         check_for_FUJI_file();
+
+#ifdef ESP_PLATFORM
+        if (host && path && tape_flags.FUJI && !tape_flags.turbo2000 && !tape_flags.qros)
+        {
+            _audio.mount(*host, path);
+            if (_audio.duration_us())
+                cache_cas_for_audio();
+        }
+#endif
 
         // If turbo format, mount loader XEX on a free disk slot
         if (tape_flags.turbo2000 || tape_flags.qros)
@@ -283,6 +309,7 @@ void sioCassette::mount_cassette_file(fnFile *f, size_t fz)
 
 void sioCassette::sio_enable_cassette()
 {
+    std::lock_guard lock(_cas_playback_mutex);
     // before anything below decides from the position of the tape
     apply_pending_rewind();
 
@@ -290,7 +317,9 @@ void sioCassette::sio_enable_cassette()
 
     if (cassetteMode == cassette_mode_t::playback)
     {
-        SYSTEM_BUS.setBaudrate(CASSETTE_BAUDRATE);
+        if (!_at_audio_end)
+            SYSTEM_BUS.setBaudrate(tape_flags.FUJI && !tape_flags.turbo2000 && !tape_flags.qros
+                                       ? baud : CASSETTE_BAUDRATE);
         // Only reset boot flag on fresh mount (tape_offset==0), not on
         // motor OFF/ON cycles during T2K playback between blocks.
         // Skip reset if turbo loader XEX is already mounted on disk —
@@ -341,6 +370,9 @@ void sioCassette::sio_enable_cassette()
 
 void sioCassette::sio_disable_cassette()
 {
+#ifdef ESP_PLATFORM
+    _audio.pause();
+#endif
     if (cassetteActive)
     {
         cassetteActive = false;
@@ -363,17 +395,25 @@ void sioCassette::sio_disable_cassette()
     }
 }
 
-void sioCassette::sio_handle_cassette()
+bool sioCassette::sio_handle_cassette()
 {
     if (cassetteMode == cassette_mode_t::playback)
     {
+        std::unique_lock lock(_cas_playback_mutex);
+        if (!_mounted)
+            return false;
         apply_pending_rewind();
+        if (_at_audio_end)
+            return false;
 
         // Turbo 2000 plays the whole tape in one call and never leaves the start between calls, so
         // there is nothing for the trail to follow. For the others a completed record moves the tape on.
         const size_t before = tape_offset;
         _trail.sync(_tape_generation, before);
-        _record_ms = CAS_LEGACY_BLOCK_MS; // FUJI and QROS records say how long they took
+        _record_us = uint64_t{CAS_LEGACY_BLOCK_MS} * 1000;
+
+        if (tape_flags.turbo2000 || tape_flags.qros || !tape_flags.FUJI)
+            lock.unlock();
 
         if (tape_flags.turbo2000)
             tape_offset = send_turbo2000_tape_block(tape_offset);
@@ -385,18 +425,20 @@ void sioCassette::sio_handle_cassette()
             tape_offset = send_tape_block(tape_offset);
 
         if (!tape_flags.turbo2000 && tape_offset > before)
-            _trail.played(tape_offset, _record_ms, baud);
+            _trail.played_us(tape_offset, _record_us, baud);
 
         // if after trying to send data, still at the start, then turn off tape
         if (tape_offset == 0 || !cassetteActive)
         {
             sio_disable_cassette();
         }
+        return !_at_audio_end;
     }
     else if (cassetteMode == cassette_mode_t::record)
     {
         tape_offset = receive_FUJI_tape_block(tape_offset);
     }
+    return true;
 }
 
 void sioCassette::rewind()
@@ -418,8 +460,13 @@ void sioCassette::apply_pending_rewind()
     if (request.kind == CassetteRewind::Kind::none)
         return;
 
+    _at_audio_end = false;
+    uint64_t elapsed_us = 0;
 #ifdef ESP_PLATFORM
     // the waveforms of the old position must not outlive it
+    _audio.rewind();
+    elapsed_us = _audio_gap_us;
+    _audio_gap_us = 0;
     turbo2000_deinit_rmt();
     qros_pilot_off();
 #endif
@@ -428,14 +475,18 @@ void sioCassette::apply_pending_rewind()
     {
         Debug_println("rewind: to the start");
         rewind();
+        if (cassetteActive)
+            SYSTEM_BUS.setBaudrate(baud);
         return;
     }
 
     // seconds: a lookup in what has been played, with no access to the file
     _trail.sync(_tape_generation, tape_offset);
-    const CassetteBoundary target = _trail.rewind_by(request.seconds);
+    const CassetteBoundary target = _trail.rewind_by(request.seconds, elapsed_us);
     tape_offset = target.offset;
     baud = target.baud;
+    if (cassetteActive)
+        SYSTEM_BUS.setBaudrate(baud);
     Debug_printf("rewind: %u s back to offset %u\n", static_cast<unsigned>(request.seconds),
                  static_cast<unsigned>(tape_offset));
 }
@@ -621,32 +672,82 @@ void sioCassette::check_for_FUJI_file()
 }
 
 #ifdef ESP_PLATFORM
-// Polled by cassette_fsk_play_run() while a run's RMT transmission is in
-// flight, so it can abort a run whose MOTOR has genuinely dropped.
-static bool cassette_fsk_motor_dropped(void *ctx)
+void sioCassette::cache_cas_for_audio()
 {
-    return static_cast<sioCassette *>(ctx)->motor_dropped();
+    constexpr size_t cache_limit = 256 * 1024;
+    if (filesize == 0 || filesize > cache_limit)
+        return;
+
+    auto cache = std::unique_ptr<FileHandlerMem>(new (std::nothrow) FileHandlerMem);
+    if (!cache || cache->grow(filesize) != 0 || fnio::fseek(_file, 0, SEEK_SET) != 0)
+        return;
+
+    // Keep CAS reads from interrupting the WAV on the same host.
+    uint8_t bytes[512];
+    for (size_t remaining = filesize; remaining != 0;)
+    {
+        const size_t count = std::min(remaining, sizeof(bytes));
+        if (fnio::fread(bytes, 1, count, _file) != count ||
+            cache->write(bytes, 1, count) != count)
+            return;
+        remaining -= count;
+    }
+    if (cache->seek(0, SEEK_SET) != 0)
+        return;
+    _cached_cas = std::move(cache);
+    Debug_printf("Cassette: cached %u CAS bytes for audio playback\n",
+                 static_cast<unsigned>(filesize));
+}
+
+void sioCassette::start_audio_span(uint64_t tape_us, uint64_t duration_us)
+{
+    if (_audio_gap_us < duration_us)
+        _audio.play(tape_us + _audio_gap_us, duration_us - _audio_gap_us, has_pulldown());
+}
+
+success_is_true sioCassette::wait_audio_gap(uint64_t duration_us)
+{
+    if (_audio_gap_us >= duration_us)
+        RETURN_SUCCESS_AS_TRUE();
+
+    const uint64_t initial_us = _audio_gap_us;
+    const int64_t start = esp_timer_get_time();
+    do
+    {
+        if (!_mounted || motor_dropped())
+        {
+            _audio.pause();
+            RETURN_ERROR_AS_FALSE();
+        }
+        fnSystem.delay_microseconds(1000);
+        _audio_gap_us = initial_us + (esp_timer_get_time() - start);
+    } while (_audio_gap_us < duration_us);
+    _audio_gap_us = duration_us;
+    RETURN_SUCCESS_AS_TRUE();
 }
 #endif
 
 size_t sioCassette::send_FUJI_tape_block(size_t offset)
 {
-    size_t r;
-    uint16_t gap, len;
-    uint16_t buflen = 256;
-    unsigned char first = 1;
     struct tape_FUJI_hdr *hdr = (struct tape_FUJI_hdr *)atari_sector_buffer;
     uint8_t *p = hdr->chunk_type;
 
-    size_t starting_offset = offset;
-
-    while (offset < filesize)
+    const size_t starting_offset = offset;
+    fnFile *file = _file;
+#ifdef ESP_PLATFORM
+    if (_cached_cas)
+        file = _cached_cas.get();
+    const uint64_t tape_us = _trail.cursor().time_us();
+    const uint64_t audio_end = _audio.duration_us();
+#endif
+    while (offset < filesize && filesize - offset >= sizeof(*hdr))
     {
         // looking for a data header while handling baud changes along the way
         Debug_printf("Offset: %u\r\n", offset);
-        fnio::fseek(_file, offset, SEEK_SET);
-        fnio::fread(atari_sector_buffer, 1, sizeof(struct tape_FUJI_hdr), _file);
-        len = hdr->chunk_length;
+        if (fnio::fseek(file, offset, SEEK_SET) != 0 ||
+            fnio::fread(atari_sector_buffer, 1, sizeof(*hdr), file) != sizeof(*hdr) ||
+            hdr->chunk_length > filesize - offset - sizeof(*hdr))
+            return 0;
 
         if (p[0] == 'd' && //is a data header?
             p[1] == 'a' &&
@@ -660,7 +761,8 @@ size_t sioCassette::send_FUJI_tape_block(size_t offset)
         {
             break;
         }
-        else if (p[0] == 'b' && //is a baud header?
+        else if (hdr->irg_length != 0 &&
+                 p[0] == 'b' && //is a baud header?
                  p[1] == 'a' &&
                  p[2] == 'u' &&
                  p[3] == 'd')
@@ -668,43 +770,61 @@ size_t sioCassette::send_FUJI_tape_block(size_t offset)
             baud = hdr->irg_length;
             SYSTEM_BUS.setBaudrate(baud);
         }
-        offset += sizeof(struct tape_FUJI_hdr) + len;
+        offset += sizeof(*hdr) + hdr->chunk_length;
     }
 
-    // TO DO : check that "data" record was actually found - not done by SDrive until after IRG by checking offset<filesize
-
-    const bool is_fsk = fsk_is_chunk_type(p);
-    const size_t fsk_header_offset = offset;
-
-    gap = hdr->irg_length; //save GAP
-    len = hdr->chunk_length;
-    if (!is_fsk)
-        _record_ms = cas_data_record_ms(gap, len, baud); // fsk sets _record_ms itself, below, from the played run
-    Debug_printf("Baud: %u Length: %u Gap: %u ", baud, len, gap);
-
-    fnLedManager.set(eLed::LED_BUS, true);
-    while (gap)
+    if (filesize - offset < sizeof(*hdr))
     {
 #ifdef ESP_PLATFORM
-        gap--;
-        fnSystem.delay_microseconds(999); // shave off a usec for the MOTOR pin check
-#else
-        int step;
-        // SYSTEM_BUS is fnSioCom
-        if (SYSTEM_BUS.isBoIP())
-            step = gap > 1000 ? 1000 : gap; // step is 1000 ms (NetSIO)
-        else
-            step = gap > 20 ? 20 : gap; // step is 20 ms (SerialSIO)
-        gap -= step;
-        SYSTEM_BUS.bus_idle(step); // idle bus (i.e. delay for SerialSIO, BUS_IDLE message for NetSIO)
-#endif
-        if (has_pulldown() && !motor_line() && gap > 1000)
+        if (audio_end)
         {
-            fnLedManager.set(eLed::LED_BUS, false);
-            return starting_offset;
+            _record_us = 0;
+            // Some recordings have narration after the final data record.
+            if (tape_us + _audio_gap_us < audio_end)
+            {
+                const uint64_t end = std::min(audio_end - tape_us, _audio_gap_us + 100000);
+                start_audio_span(tape_us, end);
+                wait_audio_gap(end);
+            }
+            else
+            {
+                _audio.pause();
+                _at_audio_end = true;
+                SYSTEM_BUS.setBaudrate(SIO_STANDARD_BAUDRATE);
+            }
+            return filesize;
         }
+#endif
+        return 0;
     }
+
+    const bool is_fsk = fsk_is_chunk_type(p);
+    const uint16_t gap_ms = hdr->irg_length;
+    const uint16_t length = hdr->chunk_length;
+    const uint64_t gap_us = uint64_t{gap_ms} * 1000;
+    _record_us = gap_us + length * 10000000ULL / baud; // 8N1
+    Debug_printf("Baud: %u Length: %u Gap: %u ", baud, length, gap_ms);
+
+    // Keep storage latency out of the gap before the first byte.
+    size_t buffered = 0;
+    if (!is_fsk && length)
+    {
+        buffered = std::min<size_t>(length, sizeof(atari_sector_buffer));
+        if (fnio::fread(atari_sector_buffer, 1, buffered, file) != buffered)
+            return starting_offset;
+    }
+
+    fnLedManager.set(eLed::LED_BUS, true);
+#ifdef ESP_PLATFORM
+    if (audio_end)
+        start_audio_span(tape_us, is_fsk ? gap_us : _record_us);
+    const auto played = audio_end ? wait_audio_gap(gap_us) : wait_FUJI_gap(gap_ms);
+#else
+    const auto played = wait_FUJI_gap(gap_ms);
+#endif
     fnLedManager.set(eLed::LED_BUS, false);
+    if (played.is_error() || !_mounted)
+        return starting_offset;
 
     // wait until after delay for new line so can see it in timestamp
     Debug_printf("\r\n");
@@ -712,63 +832,83 @@ size_t sioCassette::send_FUJI_tape_block(size_t offset)
     if (is_fsk)
     {
 #ifdef ESP_PLATFORM
+        _audio.pause();
+        struct Playback
+        {
+            sioCassette *cassette;
+            uint64_t tape_us;
+        } playback{this, tape_us + gap_us};
         const CassetteFSKPlayResult fsk_result = cassette_fsk_play_run(
-            _file, filesize, fsk_header_offset, len, cassette_fsk_motor_dropped, this, _fsk_loader);
-        _record_ms = gap > UINT32_MAX - fsk_result.waveform_ms
-            ? UINT32_MAX : gap + fsk_result.waveform_ms;
+            file, filesize, offset, length, _fsk_loader,
+            {&playback,
+             [](void *ctx) {
+                 auto &cassette = *static_cast<Playback *>(ctx)->cassette;
+                 return !cassette._mounted || cassette.motor_dropped();
+             },
+             [](void *ctx) {
+                 auto &state = *static_cast<Playback *>(ctx);
+                 state.cassette->_audio.play(state.tape_us, UINT64_MAX, state.cassette->has_pulldown());
+             }});
+        _audio.pause();
+        _record_us = gap_us + fsk_result.waveform_us;
         if (fsk_result.status != CassetteFSKStatus::ok)
             return starting_offset; // fail safe: replay the same run from the same point next call
+        _audio_gap_us = 0;
         return fsk_result.next_offset;
 #else
         // No RMT on this platform: skip the chunk, same as any unrecognized
         // chunk type falls through today.
-        return fsk_header_offset + sizeof(struct tape_FUJI_hdr) + len;
+        return offset + sizeof(*hdr) + length;
 #endif
     }
 
-    if (offset < filesize)
+    Debug_printf("Block %u\r\n", block);
+    offset += sizeof(*hdr);
+    for (size_t sent = 0; sent < length; sent += buffered)
     {
-        // data record
-        Debug_printf("Block %u\r\n", block);
-        // read block in 256 byte (or fewer) chunks
-        offset += sizeof(struct tape_FUJI_hdr); //skip chunk hdr
-        while (len)
+        if (!_mounted)
+            return starting_offset;
+        if (sent != 0)
         {
-            if (len > 256)
-            {
-                buflen = 256;
-                len -= 256;
-            }
-            else
-            {
-                buflen = len;
-                len = 0;
-            }
-
-            fnio::fseek(_file, offset, SEEK_SET);
-            r = fnio::fread(atari_sector_buffer, 1, buflen, _file);
-            offset += r;
-
-            Debug_printf("Sending %u bytes\r\n", buflen);
-            for (int i = 0; i < buflen; i++)
-                Debug_printf("%02x ", atari_sector_buffer[i]);
-            SYSTEM_BUS.write(atari_sector_buffer, buflen);
-            SYSTEM_BUS.flushOutput(); // wait for all data to be sent just like a tape
-            Debug_printf("\r\n");
-
-            if (first && atari_sector_buffer[2] == 0xfe)
-            {
-                // resets block counter for next section
-                block = 0;
-            }
-            first = 0;
+            buffered = std::min<size_t>(length - sent, sizeof(atari_sector_buffer));
+            if (fnio::fread(atari_sector_buffer, 1, buffered, file) != buffered)
+                return starting_offset;
         }
+#ifdef ESP_PLATFORM
+        if (audio_end && motor_dropped())
+        {
+            _audio.pause();
+            return starting_offset;
+        }
+#endif
+        SYSTEM_BUS.write(atari_sector_buffer, buffered);
+        SYSTEM_BUS.flushOutput();
+        if (sent == 0 && buffered >= 3 && atari_sector_buffer[2] == 0xfe)
+            block = 0;
     }
-    else
+#ifdef ESP_PLATFORM
+    _audio_gap_us = 0;
+#endif
+    return offset + length;
+}
+
+success_is_true sioCassette::wait_FUJI_gap(uint16_t gap)
+{
+    while (gap)
     {
-        offset = 0;
+#ifdef ESP_PLATFORM
+        --gap;
+        fnSystem.delay_microseconds(999); // shave off a usec for the MOTOR pin check
+#else
+        // NetSIO sends BUS_IDLE messages; SerialSIO polls MOTOR every 20 ms.
+        const uint16_t step = std::min<uint16_t>(gap, SYSTEM_BUS.isBoIP() ? 1000 : 20);
+        gap -= step;
+        SYSTEM_BUS.bus_idle(step);
+#endif
+        if (!_mounted || (motor_dropped() && gap > 1000))
+            RETURN_ERROR_AS_FALSE();
     }
-    return (offset);
+    RETURN_SUCCESS_AS_TRUE();
 }
 
 size_t sioCassette::receive_FUJI_tape_block(size_t offset)
@@ -1117,7 +1257,7 @@ size_t sioCassette::send_QROS_tape_block(size_t offset)
 
     gap = hdr->irg_length;
     len = hdr->chunk_length;
-    _record_ms = cas_data_record_ms(gap, len, baud);
+    _record_us = uint64_t{cas_data_record_ms(gap, len, baud)} * 1000;
     Debug_printf("QROS block %u: baud=%u len=%u gap=%u turbo=%d\n",
                  block, baud, len, gap, is_turbo);
 

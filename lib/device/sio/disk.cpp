@@ -234,9 +234,6 @@ error_is_true sioDisk::mount(fnFile *f, const char *filename, uint32_t disksize,
         SYSTEM_BUS.platformFuji->cassette()->stop_fsk_loader();
     }
 
-    // Destroy any existing MediaType
-    _media.reset();
-
     // Determine MediaType based on filename extension
     if (disk_type == MEDIATYPE_UNKNOWN && filename != nullptr)
         disk_type = MediaType::discover_mediatype(filename);
@@ -246,16 +243,19 @@ error_is_true sioDisk::mount(fnFile *f, const char *filename, uint32_t disksize,
     {
     case MEDIATYPE_CAS:
     case MEDIATYPE_WAV:
-        // open the cassette file
-        _is_tape = true;
-        SYSTEM_BUS.platformFuji->cassette()->mount_cassette_file(f, disksize);
+        mount_cassette(f, disksize);
         RETURN_SUCCESS_AS_FALSE();
-        // TODO left off here for tape cassette
-        break;
     default:
         RETURN_ERROR_IF(mount_disk_media(f, filename, disksize, disk_type)
                         == MEDIATYPE_UNKNOWN);
     }
+}
+
+void sioDisk::mount_cassette(fnFile *file, uint32_t size, fujiHost *host, const char *path)
+{
+    _media.reset();
+    _is_tape = true;
+    SYSTEM_BUS.platformFuji->cassette()->mount_cassette_file(file, size, host, path);
 }
 
 // Mount a disk media type directly (ATR/XEX/ATX).

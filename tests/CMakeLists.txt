@@ -1545,6 +1545,19 @@ target_include_directories(cassettefskread_tests PRIVATE
 
 add_test(NAME cassettefskread_tests COMMAND cassettefskread_tests)
 
+add_executable(cas_audio_tests
+    CasAudioTests.cpp
+    ${CMAKE_SOURCE_DIR}/lib/media/atari/casAudio.cpp
+)
+target_compile_definitions(cas_audio_tests PRIVATE FNIO_IS_STDIO)
+target_include_directories(cas_audio_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/media/atari
+    ${CMAKE_SOURCE_DIR}/lib/FileSystem
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/components_pc
+)
+add_test(NAME cas_audio_tests COMMAND cas_audio_tests)
+
 # ------------------------------------------------------------------------------
 # The N: TCP protocol (lib/network-protocol/TCP.cpp) over the fake socket in
 # tcp_harness/.

@@ -143,7 +143,7 @@ void cassette_fsk_stop_tx(CassetteFSKEncode &enc)
 // One-shot RMT channel for this run only, torn down before return. `data`/`data_bytes` are the
 // opaque payload rmt_transmit() requires; the encoder reads its values through `enc`.
 CassetteFSKStatus cassette_fsk_transmit(CassetteFSKEncode &enc, const void *data, size_t data_bytes,
-                                         CassetteFSKMotorDroppedFn motor_dropped, void *motor_ctx)
+                                         const CassetteFSKPlayback &playback)
 {
     cassette_fsk_take_pin();
 
@@ -194,10 +194,11 @@ CassetteFSKStatus cassette_fsk_transmit(CassetteFSKEncode &enc, const void *data
     bool dropped = false;
     if (tx_err == ESP_OK)
     {
+        playback.started(playback.context);
         esp_err_t wait_err;
         while ((wait_err = rmt_tx_wait_all_done(channel, 100)) == ESP_ERR_TIMEOUT)
         {
-            if (!dropped && motor_dropped(motor_ctx))
+            if (!dropped && playback.motor_dropped(playback.context))
             {
                 dropped = true;
                 cassette_fsk_stop_tx(enc);
@@ -238,8 +239,7 @@ CassetteFSKStatus cassette_fsk_transmit(CassetteFSKEncode &enc, const void *data
 }
 
 CassetteFSKPlayResult cassette_fsk_play_preloaded(fnFile *file, size_t filesize, size_t header_offset,
-                                                   CassetteFSKMotorDroppedFn motor_dropped,
-                                                   void *motor_ctx)
+                                                   const CassetteFSKPlayback &playback)
 {
     CassetteFSKPlayResult result;
 
@@ -298,13 +298,11 @@ CassetteFSKPlayResult cassette_fsk_play_preloaded(fnFile *file, size_t filesize,
                  (unsigned)run.payload_bytes, (unsigned)run.value_count, (unsigned)header_offset,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
-    const uint64_t waveform_ticks = fsk_sum_waveform_ticks(payload.get(), run.value_count);
-    const uint64_t waveform_ms64 = waveform_ticks / 1000; // 1 tick == 1 us
-    result.waveform_ms = waveform_ms64 > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(waveform_ms64);
+    result.waveform_us = fsk_sum_waveform_ticks(payload.get(), run.value_count);
 
     CassetteFSKEncode enc;
     enc.preloaded = FSKPreloadedValues{payload.get(), run.value_count};
-    result.status = cassette_fsk_transmit(enc, payload.get(), run.payload_bytes, motor_dropped, motor_ctx);
+    result.status = cassette_fsk_transmit(enc, payload.get(), run.payload_bytes, playback);
     if (result.status == CassetteFSKStatus::ok)
         result.next_offset = run.next_offset;
     return result;
@@ -318,7 +316,7 @@ enum class ProgressiveOutcome : uint8_t
 
 // Waits for the start gate, then plays the run while the loader keeps filling it.
 ProgressiveOutcome cassette_fsk_stream_run(CassetteFSKLoader &loader,
-                                           CassetteFSKMotorDroppedFn motor_dropped, void *motor_ctx,
+                                           const CassetteFSKPlayback &playback,
                                            CassetteFSKPlayResult &result)
 {
     const FSKProgressiveRun &run = loader.run();
@@ -346,7 +344,7 @@ ProgressiveOutcome cassette_fsk_stream_run(CassetteFSKLoader &loader,
             Debug_println("FSK: loader failed before the runway, preloading");
             return ProgressiveOutcome::fall_back;
         }
-        if (++ticks % CASSETTE_FSK_GATE_MOTOR_POLL_TICKS == 0 && motor_dropped(motor_ctx))
+        if (++ticks % CASSETTE_FSK_GATE_MOTOR_POLL_TICKS == 0 && playback.motor_dropped(playback.context))
         {
             result.status = CassetteFSKStatus::motor_dropped;
             return ProgressiveOutcome::played;
@@ -358,7 +356,7 @@ ProgressiveOutcome cassette_fsk_stream_run(CassetteFSKLoader &loader,
     enc.progressive = true;
     enc.published = FSKPublishedValues{&run};
     result.status = cassette_fsk_transmit(enc, run.blocks, run.block_capacity * sizeof(run.blocks[0]),
-                                           motor_dropped, motor_ctx);
+                                           playback);
     if (result.status != CassetteFSKStatus::ok)
         return ProgressiveOutcome::played;
 
@@ -368,8 +366,7 @@ ProgressiveOutcome cassette_fsk_stream_run(CassetteFSKLoader &loader,
         result.status = CassetteFSKStatus::underrun;
         return ProgressiveOutcome::played;
     }
-    const uint64_t waveform_ms64 = run.total_ticks / 1000; // 1 tick == 1 us
-    result.waveform_ms = waveform_ms64 > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(waveform_ms64);
+    result.waveform_us = run.total_ticks;
     result.next_offset = run.next_offset;
     return ProgressiveOutcome::played;
 }
@@ -377,9 +374,8 @@ ProgressiveOutcome cassette_fsk_stream_run(CassetteFSKLoader &loader,
 } // namespace
 
 CassetteFSKPlayResult cassette_fsk_play_run(fnFile *file, size_t filesize, size_t header_offset,
-                                             uint16_t chunk_length,
-                                             CassetteFSKMotorDroppedFn motor_dropped, void *motor_ctx,
-                                             CassetteFSKLoader &loader)
+                                             uint16_t chunk_length, CassetteFSKLoader &loader,
+                                           const CassetteFSKPlayback &playback)
 {
     // The gap is not part of the structural check.
     const FSKChunkHeader first = {{'f', 's', 'k', ' '}, chunk_length, 0};
@@ -388,13 +384,13 @@ CassetteFSKPlayResult cassette_fsk_play_run(fnFile *file, size_t filesize, size_
         loader.start(file, filesize, header_offset, chunk_length) == CassetteFSKLoaderStart::started)
     {
         CassetteFSKPlayResult result;
-        const ProgressiveOutcome outcome = cassette_fsk_stream_run(loader, motor_dropped, motor_ctx, result);
+        const ProgressiveOutcome outcome = cassette_fsk_stream_run(loader, playback, result);
         loader.release();
         if (outcome == ProgressiveOutcome::played)
             return result;
     }
 
-    return cassette_fsk_play_preloaded(file, filesize, header_offset, motor_dropped, motor_ctx);
+    return cassette_fsk_play_preloaded(file, filesize, header_offset, playback);
 }
 
 #endif // ESP_PLATFORM && BUILD_ATARI

@@ -20,6 +20,8 @@ protected:
     mediatype_t directoryMediaType(const char *filename) override {
         return MediaType::discover_mediatype(filename);
     }
+    error_is_true mount_media(DISK_DEVICE *disk_dev, fnFile *file, fujiDisk &disk,
+                              fujiHost &host, disk_access_flags_t mode) override;
 
     void sio_set_baudrate(const FujiSIOPacket &packet);
     void sio_set_hsio_index(const FujiSIOPacket &packet);

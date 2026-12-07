@@ -1,5 +1,6 @@
 #include "cassetteTrail.h"
 
+#include <algorithm>
 #include <cstdlib>
 
 CassetteTrail::CassetteTrail(size_t capacity, AllocFn alloc)
@@ -42,20 +43,24 @@ void CassetteTrail::restart()
         _entries[_count++] = START;
 }
 
-void CassetteTrail::played(size_t offset, uint32_t duration_ms, unsigned short baud)
+void CassetteTrail::played_us(size_t offset, uint64_t duration_us, unsigned short baud)
 {
-    if (!_valid)
-        return;
     if (offset > UINT32_MAX)
     {
         _valid = false;
         return;
     }
 
-    const uint64_t time_ms = static_cast<uint64_t>(_cursor.time_ms) + duration_ms;
+    constexpr uint64_t maximum_us = uint64_t{UINT32_MAX} * 1000;
+    const uint64_t previous_us = _cursor.time_us();
+    const uint64_t time_us = previous_us + std::min(duration_us, maximum_us - previous_us);
     _cursor.offset = static_cast<uint32_t>(offset);
-    _cursor.time_ms = time_ms > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(time_ms);
+    _cursor.time_ms = time_us / 1000;
+    _cursor.sub_ms = time_us % 1000;
     _cursor.baud = baud;
+
+    if (!_valid)
+        return;
 
     if (++_since_entry < _stride)
         return;
@@ -77,7 +82,7 @@ void CassetteTrail::compact()
     _stride *= 2;
 }
 
-CassetteBoundary CassetteTrail::rewind_by(uint32_t seconds)
+CassetteBoundary CassetteTrail::rewind_by(uint32_t seconds, uint64_t elapsed_since_boundary_us)
 {
     if (!_valid)
     {
@@ -86,11 +91,14 @@ CassetteBoundary CassetteTrail::rewind_by(uint32_t seconds)
         return START;
     }
 
-    const uint64_t back_ms = static_cast<uint64_t>(seconds) * 1000ULL;
+    const uint64_t back_us = uint64_t{seconds} * 1000000;
+    const uint64_t position_us = _cursor.time_us() + elapsed_since_boundary_us;
     size_t found = 0; // the start, unless the tape has played longer than that
-    if (back_ms < _cursor.time_ms)
+    if (back_us < position_us)
     {
-        const uint64_t target_ms = _cursor.time_ms - back_ms;
+        const uint64_t target_us = position_us - back_us;
+        if (target_us >= _cursor.time_us())
+            return _cursor;
 
         // the last boundary at or before the target; times never decrease
         size_t lo = 0;
@@ -98,7 +106,7 @@ CassetteBoundary CassetteTrail::rewind_by(uint32_t seconds)
         while (lo < hi)
         {
             const size_t mid = lo + (hi - lo) / 2;
-            if (_entries[mid].time_ms <= target_ms)
+            if (_entries[mid].time_us() <= target_us)
                 lo = mid + 1;
             else
                 hi = mid;

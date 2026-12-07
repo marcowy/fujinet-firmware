@@ -544,6 +544,15 @@ void sioFuji::sio_process(const FujiSIOPacket &packet)
     }
 }
 
+error_is_true sioFuji::mount_media(DISK_DEVICE *disk_dev, fnFile *file, fujiDisk &disk,
+                                  fujiHost &host, disk_access_flags_t mode)
+{
+    if (MediaType::discover_mediatype(disk.filename) != MEDIATYPE_CAS)
+        return fujiDevice::mount_media(disk_dev, file, disk, host, mode);
+    disk_dev->mount_cassette(file, disk.disk_size, &host, disk.filename);
+    RETURN_SUCCESS_AS_FALSE();
+}
+
 success_is_true sioFuji::fujicore_mount_disk_image_success(uint8_t deviceSlot,
                                                            disk_access_flags_t access_mode)
 {

@@ -17,7 +17,7 @@
 
 enum class CassetteFSKStatus : uint8_t
 {
-    ok,                 // the run played to completion; next_offset/waveform_ms are valid
+    ok,                 // the run played to completion
     malformed,          // header_offset was not a well-formed `fsk ` run (see casFSK.h::fsk_scan_run)
     allocation_failed,  // the PSRAM preload buffer, or an RMT resource, could not be obtained
     read_failed,        // a header or payload read came up short while preloading
@@ -31,13 +31,17 @@ struct CassetteFSKPlayResult
 {
     CassetteFSKStatus status      = CassetteFSKStatus::malformed;
     size_t            next_offset = 0; // valid only when status == ok
-    uint32_t          waveform_ms = 0; // duration of the waveform itself, excluding the leading IRG gap
+    uint64_t          waveform_us = 0; // excludes the leading IRG
 };
 
-// Polled roughly every 100 ms while a run is waiting for its runway or its RMT transmission is in
-// flight. Returns true once the caller considers the MOTOR line genuinely dropped
-// (e.g. pulldown mode and the line has been low). `ctx` is caller-defined.
-using CassetteFSKMotorDroppedFn = bool (*)(void *ctx);
+struct CassetteFSKPlayback
+{
+    void *context;
+    // Polled while waiting for the loader and during RMT transmission.
+    bool (*motor_dropped)(void *ctx);
+    // Called after RMT accepts the transmission.
+    void (*started)(void *ctx);
+};
 
 // Declared, and implemented, only for the Atari build: the implementation is
 // SIO-bus-specific (SYSTEM_BUS.flushOutput(), the SIO DATA IN pin), and only
@@ -55,9 +59,8 @@ using CassetteFSKMotorDroppedFn = bool (*)(void *ctx);
 // before this returns; if the loader cannot be started, or fails before the waveform could start,
 // the run is preloaded whole instead.
 CassetteFSKPlayResult cassette_fsk_play_run(fnFile *file, size_t filesize, size_t header_offset,
-                                             uint16_t chunk_length,
-                                             CassetteFSKMotorDroppedFn motor_dropped, void *motor_ctx,
-                                             CassetteFSKLoader &loader);
+                                           uint16_t chunk_length, CassetteFSKLoader &loader,
+                                           const CassetteFSKPlayback &playback);
 
 #endif // ESP_PLATFORM && BUILD_ATARI
 

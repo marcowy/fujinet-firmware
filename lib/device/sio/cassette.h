@@ -4,9 +4,12 @@
 #include "../../include/pinmap.h"
 
 #include <atomic>
+#include <mutex>
 
 #ifdef ESP_PLATFORM
 #include <driver/rmt_types.h>
+#include "cassetteAudio.h"
+#include "fnFileMem.h"
 #endif
 
 #include "bus.h"
@@ -27,6 +30,8 @@ enum class cassette_mode_t
     playback = 0,
     record
 };
+
+class fujiHost;
 
 // software uart conops for cassette
 // wait for falling edge and set fsk_clock
@@ -76,7 +81,7 @@ protected:
     fnFile *_file = nullptr;
     size_t filesize = 0;
 
-    bool _mounted = false;                                    // indicates if a CAS or WAV file is open
+    std::atomic<bool> _mounted{false};                        // indicates if a CAS or WAV file is open
     bool cassetteActive = false;                              // indicates if something....
     bool pulldown = true;                                     // indicates if we should use the motorline for control
     cassette_mode_t cassetteMode = cassette_mode_t::playback; // If we are in cassette mode or not
@@ -102,14 +107,15 @@ protected:
 
 public:
     void umount_cassette_file();
-    void mount_cassette_file(fnFile *f, size_t fz);
+    void mount_cassette_file(fnFile *f, size_t fz, fujiHost *host = nullptr,
+                             const char *path = nullptr);
     // Joins the progressive FSK loader, which reads the tape's file from its own task. Call before
     // that file is closed or replaced.
     void stop_fsk_loader();
 
     void sio_enable_cassette();  // setup cassette
     void sio_disable_cassette(); // stop cassette
-    void sio_handle_cassette();  // Handle incoming & outgoing data for cassette
+    bool sio_handle_cassette();  // Whether the tape occupied the SIO bus
 
     // Ask for a rewind, from any task. The tape is moved by the task that plays it, at the next point
     // where the tape is at rest: when the cassette is enabled, or between two records. Requests made
@@ -130,6 +136,7 @@ public:
     void set_pulldown(bool resistor);
 
 private:
+    std::mutex _cas_playback_mutex;
     // stuff from SDrive Arduino sketch
     size_t tape_offset = 0;
     struct tape_FUJI_hdr
@@ -145,14 +152,14 @@ private:
         unsigned char FUJI : 1;
         unsigned char turbo2000 : 1;
         unsigned char qros : 1;
-    } tape_flags;
+    } tape_flags{};
 
     uint8_t atari_sector_buffer[256];
 
     void Clear_atari_sector_buffer(uint16_t len);
 
     unsigned short block;
-    unsigned short baud;
+    unsigned short baud = CAS_DEFAULT_BAUD;
 
     // Only the task that plays the tape moves it, so a rewind is asked for here and made there.
     CassetteRewindRequest _rewind_request;
@@ -164,14 +171,22 @@ private:
     // the owner starts the trail over when it sees that.
     CassetteTrail _trail;
     std::atomic<uint32_t> _tape_generation{0};
-    uint32_t _record_ms = 0; // how long the record just played took, set by the format that played it
+    uint64_t _record_us = 0;
+    bool _at_audio_end = false;
 
 #if defined(ESP_PLATFORM) && defined(BUILD_ATARI)
     CassetteFSKLoader _fsk_loader;
+    CassetteAudio _audio;
+    std::unique_ptr<FileHandlerMem> _cached_cas;
+    void cache_cas_for_audio();
+    uint64_t _audio_gap_us = 0;
+    void start_audio_span(uint64_t tape_us, uint64_t duration_us);
+    success_is_true wait_audio_gap(uint64_t duration_us);
 #endif
 
     size_t send_tape_block(size_t offset);
     void check_for_FUJI_file();
+    success_is_true wait_FUJI_gap(uint16_t gap);
     size_t send_FUJI_tape_block(size_t offset);
     size_t receive_FUJI_tape_block(size_t offset);
 

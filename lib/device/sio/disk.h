@@ -3,6 +3,8 @@
 
 #include "FujiDiskDrive.h"
 
+class fujiHost;
+
 class sioDisk : public FujiDiskDrive
 {
 private:
@@ -26,6 +28,8 @@ public:
     error_is_true mount(fnFile *f, const char *filename, uint32_t disksize,
                         disk_access_flags_t access_mode,
                         mediatype_t disk_type = MEDIATYPE_UNKNOWN);
+    void mount_cassette(fnFile *file, uint32_t size, fujiHost *host = nullptr,
+                        const char *path = nullptr);
     mediatype_t mount_disk_media(fnFile *f, const char *filename, uint32_t disksize,
                                  mediatype_t disk_type);
     void unmount();
