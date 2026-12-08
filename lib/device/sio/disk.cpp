@@ -229,10 +229,7 @@ error_is_true sioDisk::mount(fnFile *f, const char *filename, uint32_t disksize,
 
     // A tape being replaced: the cassette must let go of its file first (see unmount()).
     if (_is_tape)
-    {
-        _is_tape = false;
-        SYSTEM_BUS.platformFuji->cassette()->stop_fsk_loader();
-    }
+        unmount();
 
     // Determine MediaType based on filename extension
     if (disk_type == MEDIATYPE_UNKNOWN && filename != nullptr)
@@ -241,14 +238,24 @@ error_is_true sioDisk::mount(fnFile *f, const char *filename, uint32_t disksize,
     // Now mount based on MediaType
     switch (disk_type)
     {
-    case MEDIATYPE_CAS:
     case MEDIATYPE_WAV:
+        return mount_wav(f, disksize);
+    case MEDIATYPE_CAS:
         mount_cassette(f, disksize);
         RETURN_SUCCESS_AS_FALSE();
     default:
         RETURN_ERROR_IF(mount_disk_media(f, filename, disksize, disk_type)
                         == MEDIATYPE_UNKNOWN);
     }
+}
+
+error_is_true sioDisk::mount_wav(fnFile *file, uint32_t size, fujiHost *host, const char *path)
+{
+    if (SYSTEM_BUS.platformFuji->cassette()->mount_wav(file, size, host, path).is_error())
+        RETURN_ERROR_AS_TRUE();
+    _media.reset();
+    _is_tape = true;
+    RETURN_SUCCESS_AS_FALSE();
 }
 
 void sioDisk::mount_cassette(fnFile *file, uint32_t size, fujiHost *host, const char *path)

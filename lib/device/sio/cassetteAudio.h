@@ -17,6 +17,7 @@ class CassetteAudio
 public:
     ~CassetteAudio();
     void mount(fujiHost &host, const char *path);
+    void mount_wav_tape(fnFile *file, const CASAudioTrack &track, bool on_tnfs);
     void unmount();
     uint64_t duration_us();
     void play(uint64_t tape_us, uint64_t duration_us, bool follow_motor);
@@ -24,6 +25,8 @@ public:
     void rewind();
 
 private:
+    enum class Playback { companion, wav_tape };
+    void mount_track(fnFile *file, const CASAudioTrack &track, bool on_tnfs, Playback playback);
     static void run(void *context);
     void stream();
 
@@ -31,8 +34,10 @@ private:
     {
         void operator()(fnFile *file) const { fnio::fclose(file); }
     };
-    std::unique_ptr<fnFile, CloseFile> _file;
+    std::unique_ptr<fnFile, CloseFile> _companion;
+    fnFile *_file = nullptr;
     CASAudioTrack _track;
+    Playback _playback = Playback::companion;
     std::mutex _mutex;
     std::condition_variable _stopped;
     TaskHandle_t _task = nullptr;

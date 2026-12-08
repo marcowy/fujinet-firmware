@@ -33,3 +33,18 @@ ffmpeg -i Tape.audio.ogg -af 'pan=mono|c0=c0' -ar 22050 -c:a pcm_u8 Tape.audio.w
 This works with FUJI CAS images that contain standard UART data or FSK. If the companion is missing
 or unsupported, the CAS loads without narration. The audio follows MOTOR in pulldown mode and
 seeks to the same record boundary as the CAS when rewound.
+
+### Stereo WAV tape images
+
+Mount a stereo PCM WAV in the cassette slot (slot 8) to play a standard 600-baud Atari tape
+directly. The right channel carries the tape tones and the left channel carries audio. Use
+8-bit or 16-bit PCM at 16–48 kHz. A FujiNet with a wired SIO audio output is required for
+narration. The firmware decodes data into RAM while the WAV is mounted. Playback can begin when the
+first data record is ready. The serial log reports the first record and the end of the scan.
+If the host allows only one file handle, playback waits for the full scan. The standalone WAV audio
+path attenuates leaked FSK tones and reduces the DAC sample rate where possible to give DMA
+more time between refills.
+
+Use a WAV with the full tape leader and all data blocks present. The decoder accepts standard
+Atari records with valid checksums. Turbo tape formats and arbitrary nonstandard FSK data do
+not use this WAV path.

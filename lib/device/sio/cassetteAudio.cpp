@@ -17,6 +17,8 @@
 #include <driver/i2s_pdm.h>
 #endif
 
+#include <optional>
+
 #include "debug.h"
 #include "bus.h"
 #include "fujiHost.h"
@@ -26,6 +28,7 @@ namespace
 {
 constexpr size_t AUDIO_FRAMES = 512;
 constexpr size_t AUDIO_DMA_BUFFERS = 6;
+constexpr size_t WAV_TAPE_DMA_BUFFERS = 8;
 constexpr size_t PCM_CACHE_BYTES = 16384;
 constexpr size_t TNFS_PCM_CACHE_BYTES = 4096;
 constexpr int64_t AUDIO_IDLE_US = 100000;
@@ -46,7 +49,7 @@ public:
 #endif
 
     ~AudioOutput() { close(); }
-    success_is_true open(uint32_t rate);
+    success_is_true open(uint32_t rate, size_t buffer_count);
     void close();
     success_is_true wait_for_buffer();
     int64_t sample_time_us() const;
@@ -67,22 +70,23 @@ private:
     QueueHandle_t _completed = nullptr;
     DmaBuffer _buffer{};
     int64_t _dma_lead_us = 0;
+    unsigned _late_buffers = 0;
 #else
     i2s_chan_handle_t _handle = nullptr;
 #endif
 };
 
-success_is_true AudioOutput::open(uint32_t rate)
+success_is_true AudioOutput::open(uint32_t rate, size_t buffer_count)
 {
 #if SOC_DAC_SUPPORTED
-    _completed = xQueueCreate(AUDIO_DMA_BUFFERS, sizeof(DmaBuffer));
+    _completed = xQueueCreate(buffer_count, sizeof(DmaBuffer));
     if (!_completed)
         RETURN_ERROR_AS_FALSE();
-    _dma_lead_us = (AUDIO_DMA_BUFFERS - 1) * AUDIO_FRAMES * 1000000ULL / rate;
+    _dma_lead_us = (buffer_count - 1) * AUDIO_FRAMES * 1000000ULL / rate;
     dac_continuous_config_t config{};
     config.chan_mask = DAC_CHANNEL_MASK_CH0;
     config.freq_hz = rate;
-    config.desc_num = AUDIO_DMA_BUFFERS;
+    config.desc_num = buffer_count;
     config.buf_size = AUDIO_FRAMES * sizeof(int16_t);
     config.clk_src = DAC_DIGI_CLK_SRC_APLL;
     if (dac_continuous_new_channels(&config, &_handle) == ESP_OK)
@@ -102,7 +106,7 @@ success_is_true AudioOutput::open(uint32_t rate)
     _completed = nullptr;
 #else
     i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    channel.dma_desc_num = AUDIO_DMA_BUFFERS;
+    channel.dma_desc_num = buffer_count;
     channel.dma_frame_num = AUDIO_FRAMES;
     channel.auto_clear_after_cb = true;
     if (i2s_new_channel(&channel, &_handle, nullptr) != ESP_OK)
@@ -132,6 +136,9 @@ void AudioOutput::close()
     dac_continuous_del_channels(_handle);
     vQueueDelete(_completed);
     _completed = nullptr;
+    if (_late_buffers)
+        Debug_printf("Cassette audio: %u DMA refill deadlines missed\n", _late_buffers);
+    _late_buffers = 0;
 #else
     i2s_channel_disable(_handle);
     i2s_del_channel(_handle);
@@ -184,7 +191,10 @@ success_is_true AudioOutput::write(Sample *samples)
 #if SOC_DAC_SUPPORTED
     // The descriptor may already be back in use after a slow file read.
     if (esp_timer_get_time() + 2000 >= sample_time_us())
+    {
+        ++_late_buffers;
         RETURN_SUCCESS_AS_TRUE();
+    }
     RETURN_SUCCESS_IF(dac_continuous_write_asynchronously(
         _handle, _buffer.data, _buffer.size, reinterpret_cast<const uint8_t *>(samples),
         bytes, nullptr) == ESP_OK);
@@ -229,10 +239,29 @@ void CassetteAudio::mount(fujiHost &host, const char *path)
         Debug_println("Ignoring malformed or unsupported cassette audio WAV");
         return;
     }
+    mount_track(file.get(), track, host.get_type() == HOSTTYPE_TNFS, Playback::companion);
+    _companion = std::move(file);
+}
+
+void CassetteAudio::mount_wav_tape(fnFile *file, const CASAudioTrack &track, bool on_tnfs)
+{
+    mount_track(file, track, on_tnfs, Playback::wav_tape);
+}
+
+void CassetteAudio::mount_track(fnFile *file, const CASAudioTrack &track, bool on_tnfs,
+                                Playback playback)
+{
+    if (PIN_DAC1 == GPIO_NUM_NC)
+        return;
+#if SOC_DAC_SUPPORTED
+    if (PIN_DAC1 != GPIO_NUM_25)
+        return;
+#endif
     std::lock_guard lock(_mutex);
     _track = track;
-    _audio_on_tnfs = host.get_type() == HOSTTYPE_TNFS;
-    _file = std::move(file);
+    _playback = playback;
+    _audio_on_tnfs = on_tnfs;
+    _file = file;
 }
 
 void CassetteAudio::unmount()
@@ -246,7 +275,8 @@ void CassetteAudio::unmount()
         _stopping = false;
     }
     _start_us = 0;
-    _file.reset();
+    _file = nullptr;
+    _companion.reset();
 }
 
 uint64_t CassetteAudio::duration_us()
@@ -263,7 +293,7 @@ void CassetteAudio::play(uint64_t tape_us, uint64_t duration_us, bool follow_mot
     if (!_task && xTaskCreatePinnedToCore(run, "casAudio", 4096, this, 8, &_task, 0) != pdPASS)
     {
         Debug_println("Could not start cassette audio task");
-        _file.reset();
+        _file = nullptr;
         return;
     }
     const int64_t now = esp_timer_get_time();
@@ -301,7 +331,7 @@ void CassetteAudio::run(void *context)
     audio.stream();
     {
         std::lock_guard lock(audio._mutex);
-        audio._file.reset();
+        audio._file = nullptr;
         audio._task = nullptr;
         audio._stopped.notify_all();
     }
@@ -321,6 +351,17 @@ void CassetteAudio::stream()
     }
     if (!cache)
         return;
+    std::optional<WAVTapeAudioFilter> filter;
+    if (_playback == Playback::wav_tape)
+        filter.emplace(_track.rate);
+    const unsigned stride = filter ? WAVTapeAudioFilter::input_stride(_track.rate) : 1;
+    const size_t buffers = filter ? WAV_TAPE_DMA_BUFFERS : AUDIO_DMA_BUFFERS;
+    const size_t input_frames_per_buffer = AUDIO_FRAMES * stride;
+    const auto output_rate = _track.rate / stride;
+    if (filter)
+        Debug_printf("Cassette audio: filtering stereo WAV, %u Hz input, %u Hz DAC\n",
+                     static_cast<unsigned>(_track.rate), static_cast<unsigned>(output_rate));
+
     AudioOutput out;
     AudioOutput::Sample samples[AUDIO_FRAMES];
     uint64_t next_frame = 0;
@@ -358,12 +399,14 @@ void CassetteAudio::stream()
         }
         if (!out.is_open())
         {
-            if (out.open(_track.rate).is_error())
+            if (out.open(output_rate, buffers).is_error())
             {
                 Debug_println("Could not enable cassette audio output");
                 return;
             }
             next_frame = 0;
+            if (filter)
+                filter->reset();
         }
         if (out.wait_for_buffer().is_error())
         {
@@ -384,36 +427,51 @@ void CassetteAudio::stream()
         }
         if (frame >= _track.frames)
             next_frame = _track.frames;
-        else if (next_frame >= _track.frames || frame > next_frame + AUDIO_FRAMES ||
-                 next_frame > frame + AUDIO_FRAMES * AUDIO_DMA_BUFFERS)
+        else if (next_frame >= _track.frames || frame > next_frame + input_frames_per_buffer ||
+                 next_frame > frame + input_frames_per_buffer * buffers)
+        {
             next_frame = frame;
+            if (filter)
+                filter->reset();
+        }
 
         for (auto &sample : samples)
         {
-            sample = AudioOutput::pcm(0);
-            if (next_frame >= _track.frames)
-                continue;
-            if (next_frame < cache_begin || next_frame >= cache_end)
+            int16_t value = 0;
+            for (unsigned input = 0; input < stride && next_frame < _track.frames; ++input, ++next_frame)
             {
-                const uint32_t count = std::min<uint32_t>(_track.frames - next_frame,
-                                                          cache_bytes / _track.frame_bytes);
-                if ((next_frame != cache_end || cache_end == 0) &&
-                    fnio::fseek(_file.get(), _track.data_offset + next_frame * _track.frame_bytes, SEEK_SET) != 0)
-                    return;
-                const size_t read_frames = _audio_on_tnfs ? 512 / _track.frame_bytes : count;
-                for (size_t read = 0; read < count;)
+                if (next_frame < cache_begin || next_frame >= cache_end)
                 {
-                    const size_t batch = std::min<size_t>(count - read, read_frames);
-                    if (fnio::fread(cache.get() + read * _track.frame_bytes,
-                                    _track.frame_bytes, batch, _file.get()) != batch)
+                    const uint32_t count = std::min<uint32_t>(_track.frames - next_frame,
+                                                              cache_bytes / _track.frame_bytes);
+                    if ((next_frame != cache_end || cache_end == 0) &&
+                        fnio::fseek(_file, _track.data_offset + next_frame * _track.frame_bytes, SEEK_SET) != 0)
+                    {
+                        Debug_printf("Cassette audio: PCM seek failed at frame %llu\n",
+                                     static_cast<unsigned long long>(next_frame));
                         return;
-                    read += batch;
+                    }
+                    const size_t read_frames = _audio_on_tnfs ? 512 / _track.frame_bytes : count;
+                    for (size_t read = 0; read < count;)
+                    {
+                        const size_t batch = std::min<size_t>(count - read, read_frames);
+                        if (fnio::fread(cache.get() + read * _track.frame_bytes,
+                                        _track.frame_bytes, batch, _file) != batch)
+                        {
+                            Debug_printf("Cassette audio: PCM read failed at frame %llu\n",
+                                         static_cast<unsigned long long>(next_frame + read));
+                            return;
+                        }
+                        read += batch;
+                    }
+                    cache_begin = next_frame;
+                    cache_end = cache_begin + count;
                 }
-                cache_begin = next_frame;
-                cache_end = cache_begin + count;
+                value = _track.sample(cache.get() + (next_frame - cache_begin) * _track.frame_bytes);
+                if (filter)
+                    value = filter->sample(value);
             }
-            sample = AudioOutput::pcm(_track.sample(cache.get() + (next_frame - cache_begin) * _track.frame_bytes));
-            ++next_frame;
+            sample = AudioOutput::pcm(value);
         }
         {
             std::lock_guard lock(_mutex);

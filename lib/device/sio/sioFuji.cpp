@@ -196,23 +196,20 @@ void sioFuji::sio_set_baudrate(const FujiSIOPacket &packet)
 // Do SIO copy
 void sioFuji::fujidev_copy_file(const FUJI_COMMAND_PACKET &packet)
 {
-    char copySpec[MAX_FILENAME_LEN] = {};
+    const uint8_t sourceSlot = packet.param(0);
+    const uint8_t destSlot = packet.param(1);
+    char copySpec[MAX_FILENAME_LEN + 1] = {};
 
     SYSTEM_BUS.transaction_accept(TRANS_STATE::WILL_GET);
-    if (SYSTEM_BUS.transaction_get(copySpec, sizeof(copySpec)).is_error())
+    if (SYSTEM_BUS.transaction_get(copySpec, MAX_FILENAME_LEN).is_error())
     {
+        Debug_printf("COPY_FILE SIO data frame failed: wire source=%u destination=%u expected=%u bytes\n",
+                     sourceSlot, destSlot, MAX_FILENAME_LEN);
         SYSTEM_BUS.transaction_error();
         return;
     }
 
-    Debug_printf("copySpec: %s\n", copySpec);
-    if (copySpec[0] == '\0' || strchr(copySpec, '|') == nullptr)
-    {
-        SYSTEM_BUS.transaction_error();
-        return;
-    }
-
-    if (fujicore_copy_file_success(packet.param(0), packet.param(1), copySpec).is_success())
+    if (fujicore_copy_file_success(sourceSlot, destSlot, copySpec).is_success())
         SYSTEM_BUS.transaction_success();
     else
         SYSTEM_BUS.transaction_error();
@@ -547,7 +544,10 @@ void sioFuji::sio_process(const FujiSIOPacket &packet)
 error_is_true sioFuji::mount_media(DISK_DEVICE *disk_dev, fnFile *file, fujiDisk &disk,
                                   fujiHost &host, disk_access_flags_t mode)
 {
-    if (MediaType::discover_mediatype(disk.filename) != MEDIATYPE_CAS)
+    const auto type = MediaType::discover_mediatype(disk.filename);
+    if (type == MEDIATYPE_WAV)
+        return disk_dev->mount_wav(file, disk.disk_size, &host, disk.filename);
+    if (type != MEDIATYPE_CAS)
         return fujiDevice::mount_media(disk_dev, file, disk, host, mode);
     disk_dev->mount_cassette(file, disk.disk_size, &host, disk.filename);
     RETURN_SUCCESS_AS_FALSE();

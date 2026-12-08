@@ -107,6 +107,7 @@ protected:
 
 public:
     void umount_cassette_file();
+    error_is_true mount_wav(fnFile *file, uint32_t size, fujiHost *host, const char *path);
     void mount_cassette_file(fnFile *f, size_t fz, fujiHost *host = nullptr,
                              const char *path = nullptr);
     // Joins the progressive FSK loader, which reads the tape's file from its own task. Call before
@@ -178,6 +179,24 @@ private:
     CassetteFSKLoader _fsk_loader;
     CassetteAudio _audio;
     std::unique_ptr<FileHandlerMem> _cached_cas;
+    struct CloseWAV
+    {
+        void operator()(fnFile *file) const { fnio::fclose(file); }
+    };
+    std::unique_ptr<fnFile, CloseWAV> _wav_file;
+    std::unique_ptr<fnFile, CloseWAV> _wav_audio_file;
+    CASAudioTrack _wav_track;
+    std::mutex _wav_mutex;
+    std::condition_variable _wav_stopped;
+    TaskHandle_t _wav_task = nullptr;
+    std::atomic<bool> _wav_cancelled{false};
+    bool _wav_on_tnfs = false;
+    std::unique_ptr<FileHandlerMem> _wav_decoded;
+    size_t _wav_size = 0;
+    bool _wav_audio_mounted = false;
+    static void decode_wav(void *context);
+    void stop_wav();
+    success_is_true use_decoded_wav();
     void cache_cas_for_audio();
     uint64_t _audio_gap_us = 0;
     void start_audio_span(uint64_t tape_us, uint64_t duration_us);

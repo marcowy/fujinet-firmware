@@ -13,6 +13,7 @@
 #include "fujiDevice.h"
 #include "../../media/atari/diskType.h"
 #include "../../media/atari/casFSK.h"
+#include "../../media/atari/wavTape.h"
 #include "cassetteFSK.h"
 
 #include "led.h"
@@ -248,6 +249,7 @@ void sioCassette::umount_cassette_file()
     std::lock_guard lock(_cas_playback_mutex);
 #ifdef ESP_PLATFORM
     _audio.unmount();
+    stop_wav();
 #endif
     stop_fsk_loader();
 #ifdef ESP_PLATFORM
@@ -266,6 +268,7 @@ void sioCassette::mount_cassette_file(fnFile *f, size_t fz, fujiHost *host, cons
     stop_fsk_loader();
 #ifdef ESP_PLATFORM
     _audio.unmount();
+    stop_wav();
     _cached_cas.reset();
     _audio_gap_us = 0;
 #endif
@@ -306,6 +309,166 @@ void sioCassette::mount_cassette_file(fnFile *f, size_t fz, fujiHost *host, cons
 
     _mounted = true;
 }
+
+error_is_true sioCassette::mount_wav(fnFile *file, uint32_t size, fujiHost *host, const char *path)
+{
+#ifdef ESP_PLATFORM
+    std::unique_ptr<fnFile, CloseWAV> wav(file);
+    CASAudioTrack track;
+    if (cassetteMode != cassette_mode_t::playback ||
+        cas_read_audio_track(file, size, track).is_error() || !wav_tape_supported(track))
+    {
+        Debug_println("Cassette: expected stereo PCM WAV at 16–48 kHz");
+        RETURN_ERROR_AS_TRUE();
+    }
+
+    std::unique_ptr<FileHandlerMem> decoded(new (std::nothrow) FileHandlerMem);
+    if (!decoded)
+    {
+        Debug_println("Cassette: could not allocate WAV data cache");
+        RETURN_ERROR_AS_TRUE();
+    }
+
+    std::unique_ptr<fnFile, CloseWAV> audio;
+    if (host && path)
+    {
+        // The disk slot path already includes the host prefix.
+        const std::string_view full_path(path);
+        const std::string_view prefix = host->get_prefix();
+        const size_t prefix_size = full_path.starts_with(prefix) ? prefix.size() : 0;
+        audio.reset(host->fnfile_open(path + prefix_size, nullptr, 0, FILE_READ));
+        if (!audio)
+            Debug_println("Cassette: WAV audio could not open a second handle, waiting for full scan");
+    }
+
+    umount_cassette_file();
+    std::lock_guard playback_lock(_cas_playback_mutex);
+    std::lock_guard wav_lock(_wav_mutex);
+    _wav_file = std::move(wav);
+    _wav_audio_file = std::move(audio);
+    _wav_decoded = std::move(decoded);
+    _wav_track = track;
+    _wav_on_tnfs = host && host->get_type() == HOSTTYPE_TNFS;
+    _wav_cancelled = false;
+    _wav_size = 0;
+    _wav_audio_mounted = false;
+    _file = nullptr;
+    filesize = 0;
+    tape_offset = 0;
+    _audio_gap_us = 0;
+    _at_audio_end = false;
+    tape_flags = {};
+    tape_flags.FUJI = 1;
+    baud = CAS_DEFAULT_BAUD;
+    block = 0;
+    if (xTaskCreatePinnedToCore(decode_wav, "wavTape", 8192, this, 1, &_wav_task, 0) != pdPASS)
+    {
+        _wav_decoded.reset();
+        _wav_audio_file.reset();
+        _wav_file.reset();
+        Debug_println("Cassette: could not start WAV decoder task");
+        RETURN_ERROR_AS_TRUE();
+    }
+    _mounted = true;
+    Debug_println("Cassette: preparing WAV data track");
+    RETURN_SUCCESS_AS_FALSE();
+#else
+    fnio::fclose(file);
+    RETURN_ERROR_AS_TRUE();
+#endif
+}
+
+#ifdef ESP_PLATFORM
+void sioCassette::decode_wav(void *context)
+{
+    auto &cassette = *static_cast<sioCassette *>(context);
+    WAVCasWriter writer(cassette._wav_decoded.get());
+    struct Scan
+    {
+        sioCassette &cassette;
+        WAVCasWriter &writer;
+        size_t write_offset = 0;
+        unsigned reads = 0;
+        unsigned records = 0;
+    } scan{cassette, writer};
+    const auto prepared = wav_decode_tape(cassette._wav_file.get(), cassette._wav_track, {&scan,
+        [](void *ctx, const WAVTapeRecord &record) -> success_is_true {
+            auto &state = *static_cast<Scan *>(ctx);
+            auto &tape = state.cassette;
+            std::lock_guard lock(tape._wav_mutex);
+            if (tape._wav_cancelled ||
+                tape._wav_decoded->seek(state.write_offset, SEEK_SET) != 0 ||
+                (state.records == 0 && state.writer.start().is_error()) ||
+                state.writer.append(record).is_error())
+                RETURN_ERROR_AS_FALSE();
+            state.write_offset = tape._wav_decoded->tell();
+            ++state.records;
+            // Publish only complete records. Playback copies each record under the same lock.
+            tape._wav_size = state.write_offset;
+            if (state.records == 1 && tape._wav_audio_file)
+                Debug_println("Cassette: WAV ready (first data record)");
+            RETURN_SUCCESS_AS_TRUE();
+        },
+        [](void *ctx) -> success_is_true {
+            auto &state = *static_cast<Scan *>(ctx);
+            if (++state.reads % 64 == 0)
+                vTaskDelay(1);
+            RETURN_SUCCESS_IF(!state.cassette._wav_cancelled);
+        }});
+
+    {
+        std::lock_guard lock(cassette._wav_mutex);
+        if (!cassette._wav_cancelled)
+        {
+            if (prepared.is_success())
+                Debug_printf("Cassette: WAV scan complete (%u data records)\n", scan.records);
+            else
+                Debug_printf("Cassette: WAV scan failed after %u data records\n", scan.records);
+        }
+        cassette._wav_task = nullptr;
+        cassette._wav_stopped.notify_all();
+    }
+    vTaskDelete(nullptr);
+}
+
+void sioCassette::stop_wav()
+{
+    std::unique_lock lock(_wav_mutex);
+    if (_wav_task)
+    {
+        _wav_cancelled = true;
+        _wav_stopped.wait(lock, [this] { return _wav_task == nullptr; });
+    }
+    _wav_decoded.reset();
+    _wav_audio_file.reset();
+    _wav_file.reset();
+    _wav_size = 0;
+}
+
+success_is_true sioCassette::use_decoded_wav()
+{
+    std::lock_guard lock(_wav_mutex);
+    if (_wav_task && (!_wav_audio_file || tape_offset >= _wav_size))
+        RETURN_ERROR_AS_FALSE();
+    if (_wav_size == 0)
+    {
+        _wav_file.reset();
+        _wav_audio_file.reset();
+        _mounted = false;
+        sio_disable_cassette();
+        RETURN_ERROR_AS_FALSE();
+    }
+
+    filesize = _wav_size;
+    if (!_wav_audio_mounted)
+    {
+        fnFile *audio = _wav_audio_file ? _wav_audio_file.get() : _wav_file.get();
+        _audio.mount_wav_tape(audio, _wav_track, _wav_on_tnfs);
+        _wav_audio_mounted = true;
+    }
+    RETURN_SUCCESS_AS_TRUE();
+}
+#endif
 
 void sioCassette::sio_enable_cassette()
 {
@@ -403,6 +566,10 @@ bool sioCassette::sio_handle_cassette()
         if (!_mounted)
             return false;
         apply_pending_rewind();
+#ifdef ESP_PLATFORM
+        if (_wav_file && use_decoded_wav().is_error())
+            return false;
+#endif
         if (_at_audio_end)
             return false;
 
@@ -735,7 +902,13 @@ size_t sioCassette::send_FUJI_tape_block(size_t offset)
     const size_t starting_offset = offset;
     fnFile *file = _file;
 #ifdef ESP_PLATFORM
-    if (_cached_cas)
+    std::unique_lock wav_lock(_wav_mutex, std::defer_lock);
+    if (_wav_file)
+    {
+        wav_lock.lock();
+        file = _wav_decoded.get();
+    }
+    else if (_cached_cas)
         file = _cached_cas.get();
     const uint64_t tape_us = _trail.cursor().time_us();
     const uint64_t audio_end = _audio.duration_us();
@@ -776,6 +949,8 @@ size_t sioCassette::send_FUJI_tape_block(size_t offset)
     if (filesize - offset < sizeof(*hdr))
     {
 #ifdef ESP_PLATFORM
+        if (wav_lock.owns_lock())
+            wav_lock.unlock();
         if (audio_end)
         {
             _record_us = 0;
@@ -816,6 +991,8 @@ size_t sioCassette::send_FUJI_tape_block(size_t offset)
 
     fnLedManager.set(eLed::LED_BUS, true);
 #ifdef ESP_PLATFORM
+    if (wav_lock.owns_lock())
+        wav_lock.unlock();
     if (audio_end)
         start_audio_span(tape_us, is_fsk ? gap_us : _record_us);
     const auto played = audio_end ? wait_audio_gap(gap_us) : wait_FUJI_gap(gap_ms);

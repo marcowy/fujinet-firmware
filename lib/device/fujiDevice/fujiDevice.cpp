@@ -20,6 +20,7 @@
  */
 
 #include "fujiDevice.h"
+#include <cerrno>
 #include <memory>
 #include <new>
 #include "Cartridge.h"
@@ -1078,75 +1079,227 @@ dirEntryDetails fujiDevice::_additional_direntry_details(fsdir_entry_t *f)
 success_is_true fujiDevice::fujicore_copy_file_success(uint8_t sourceSlot, uint8_t destSlot,
                                                        std::string copySpec)
 {
-    std::string sourcePath;
-    std::string destPath;
-    fnFile *sourceFile;
-    fnFile *destFile;
-    char *dataBuf;
-
-    // Check for malformed copyspec.
-    if (copySpec.empty() || copySpec.find_first_of("|") == std::string::npos)
-        RETURN_ERROR_AS_FALSE();
-
-    // Protocol sends 1-based slot numbers; convert to 0-based array indices.
-    if (sourceSlot == 0 || destSlot == 0)
-        RETURN_ERROR_AS_FALSE();
-
-    sourceSlot--;
-    destSlot--;
-
-    if (validate_host_slot(sourceSlot, "copy_file_source").is_error()
-        || validate_host_slot(destSlot, "copy_file_dest").is_error())
-        RETURN_ERROR_AS_FALSE();
-
-    // Chop up copyspec.
-    sourcePath = copySpec.substr(0, copySpec.find_first_of("|"));
-    destPath = copySpec.substr(copySpec.find_first_of("|") + 1);
-
-    // At this point, if last part of dest path is / then copy filename from source.
-    if (destPath.back() == '/')
+    const auto separator = copySpec.find('|');
+    if (separator == std::string::npos || separator == 0 || separator + 1 == copySpec.size() ||
+        copySpec.find('|', separator + 1) != std::string::npos)
     {
-        Debug_printf("append source file\n");
-        std::string sourceFilename = sourcePath.substr(sourcePath.find_last_of("/") + 1);
-        destPath += sourceFilename;
-    }
-
-    // Mount hosts, if needed.
-    _fnHosts[sourceSlot].mount();
-    _fnHosts[destSlot].mount();
-
-    // Open files...
-    sourceFile = _fnHosts[sourceSlot].fnfile_open(
-        sourcePath.c_str(), (char *)sourcePath.c_str(), sourcePath.size() + 1, "rb");
-    if (sourceFile == nullptr)
-        RETURN_ERROR_AS_FALSE();
-
-    destFile = _fnHosts[destSlot].fnfile_open(destPath.c_str(), (char *)destPath.c_str(),
-                                              destPath.size() + 1, "wb");
-    if (destFile == nullptr)
-    {
-        fnio::fclose(sourceFile);
+        Debug_printf("COPY_FILE invalid spec: wire source=%u destination=%u spec=\"%s\"\n",
+                     sourceSlot, destSlot, copySpec.c_str());
         RETURN_ERROR_AS_FALSE();
     }
 
-    dataBuf = (char *)malloc(532);
-    if (dataBuf == nullptr)
+    const std::string sourcePath = copySpec.substr(0, separator);
+    std::string destPath = copySpec.substr(separator + 1);
+    const auto sourceName = sourcePath.find_last_of("/\\") + 1;
+    if (sourceName == sourcePath.size())
     {
-        fnio::fclose(sourceFile);
-        fnio::fclose(destFile);
+        Debug_printf("COPY_FILE missing source filename: wire source=%u destination=%u spec=\"%s\"\n",
+                     sourceSlot, destSlot, copySpec.c_str());
+        RETURN_ERROR_AS_FALSE();
+    }
+    if (destPath.back() == '/' || destPath.back() == '\\')
+        destPath += sourcePath.substr(sourceName);
+
+    // Every client sends 1-based slots on the wire. Slots 1–7 are ambiguous otherwise.
+    if (sourceSlot == 0 || sourceSlot > MAX_HOSTS || destSlot == 0 || destSlot > MAX_HOSTS)
+    {
+        Debug_printf("COPY_FILE invalid wire slots source=%u destination=%u (expected 1..%u) src=\"%s\" dst=\"%s\"\n",
+                     sourceSlot, destSlot, MAX_HOSTS, sourcePath.c_str(), destPath.c_str());
+        RETURN_ERROR_AS_FALSE();
+    }
+    const auto sourceIndex = sourceSlot - 1;
+    const auto destIndex = destSlot - 1;
+    auto &sourceHost = _fnHosts[sourceIndex];
+    auto &destHost = _fnHosts[destIndex];
+    Debug_printf("COPY_FILE wire=%u->%u index=%u->%u host=\"%s\"->\"%s\" src=\"%s\" dst=\"%s\"\n",
+                 sourceSlot, destSlot, static_cast<unsigned>(sourceIndex),
+                 static_cast<unsigned>(destIndex), sourceHost.get_hostname(), destHost.get_hostname(),
+                 sourcePath.c_str(), destPath.c_str());
+
+    if (sourceHost.mount().is_error())
+    {
+        Debug_printf("COPY_FILE source mount failed: index=%d host=\"%s\" path=\"%s\"\n",
+                     sourceIndex, sourceHost.get_hostname(), sourcePath.c_str());
+        RETURN_ERROR_AS_FALSE();
+    }
+    if (sourceIndex != destIndex && destHost.mount().is_error())
+    {
+        Debug_printf("COPY_FILE destination mount failed: index=%d host=\"%s\" path=\"%s\"\n",
+                     destIndex, destHost.get_hostname(), destPath.c_str());
         RETURN_ERROR_AS_FALSE();
     }
 
-    size_t count = 0;
-    do
+    char sourceFull[MAX_PATHLEN]{};
+    char destFull[MAX_PATHLEN]{};
+    if (!util_concat_paths(sourceFull, sourceHost.get_prefix(), sourcePath.c_str(), sizeof(sourceFull)) ||
+        !util_concat_paths(destFull, destHost.get_prefix(), destPath.c_str(), sizeof(destFull)))
     {
-        count = fnio::fread(dataBuf, 1, 532, sourceFile);
-        fnio::fwrite(dataBuf, 1, count, destFile);
-    } while (count > 0);
+        Debug_printf("COPY_FILE path expansion failed: src prefix=\"%s\" path=\"%s\" dst prefix=\"%s\" path=\"%s\"\n",
+                     sourceHost.get_prefix(), sourcePath.c_str(), destHost.get_prefix(), destPath.c_str());
+        RETURN_ERROR_AS_FALSE();
+    }
 
-    fnio::fclose(sourceFile);
-    fnio::fclose(destFile);
-    free(dataBuf);
+    const bool destOnSD = destHost.get_type() == HOSTTYPE_LOCAL;
+    const bool sameServer = sourceHost.get_type() == destHost.get_type() &&
+                            strcasecmp(sourceHost.get_hostname(), destHost.get_hostname()) == 0;
+    if (sameServer)
+    {
+        auto canonical = [](std::string path) {
+            for (auto &character : path)
+                if (character == '\\')
+                    character = '/';
+            if (path.front() != '/')
+                path.insert(path.begin(), '/');
+            return util_get_canonical_path(std::move(path));
+        };
+        const auto sourceName = canonical(sourceFull);
+        const auto destName = canonical(destFull);
+        if (sourceName == destName || ((destOnSD || destHost.get_type() == HOSTTYPE_SMB) &&
+            strcasecmp(sourceName.c_str(), destName.c_str()) == 0))
+        {
+            Debug_printf("COPY_FILE source and destination identify the same file: \"%s\" / \"%s\"\n",
+                         sourceFull, destFull);
+            RETURN_ERROR_AS_FALSE();
+        }
+    }
+
+    const auto closeFile = [](fnFile *file) { fnio::fclose(file); };
+    errno = 0;
+    std::unique_ptr<fnFile, decltype(closeFile)> source(
+        sourceHost.fnfile_open(sourcePath.c_str(), nullptr, 0, "rb"), closeFile);
+    const int sourceOpenError = errno;
+    Debug_printf("COPY_FILE source open rb: index=%d path=\"%s\" result=%s errno=%d\n",
+                 sourceIndex, sourceFull, source ? "ok" : "failed", sourceOpenError);
+    if (!source)
+        RETURN_ERROR_AS_FALSE();
+
+    errno = 0;
+    const int seekEnd = fnio::fseek(source.get(), 0, SEEK_END);
+    const long length = seekEnd == 0 ? fnio::ftell(source.get()) : -1;
+    const int seekStart = length >= 0 ? fnio::fseek(source.get(), 0, SEEK_SET) : -1;
+    if (length < 0 || seekStart != 0)
+    {
+        Debug_printf("COPY_FILE source size/rewind failed: path=\"%s\" seekEnd=%d length=%ld seekStart=%d errno=%d\n",
+                     sourceFull, seekEnd, length, seekStart, errno);
+        RETURN_ERROR_AS_FALSE();
+    }
+
+    // Stage SD writes beside the destination so a failed copy leaves the original intact.
+    std::string staging;
+    if (destOnSD)
+    {
+        const std::string fullPath(destFull);
+        const auto directory = fullPath.substr(0, fullPath.find_last_of("/\\") + 1);
+        char name[16];
+        snprintf(name, sizeof(name), "%08lx.tmp", static_cast<unsigned long>(fnSystem.random()));
+        staging = directory + name;
+        if (staging.size() >= sizeof(destFull) || strcasecmp(staging.c_str(), destFull) == 0 ||
+            fnSDFAT.exists(staging.c_str()) || fnSDFAT.is_dir(destFull))
+        {
+            Debug_printf("COPY_FILE invalid SD destination or staging path: dst=\"%s\" staging=\"%s\"\n",
+                         destFull, staging.c_str());
+            RETURN_ERROR_AS_FALSE();
+        }
+    }
+
+    errno = 0;
+    std::unique_ptr<fnFile, decltype(closeFile)> dest(
+        destOnSD ? fnSDFAT.fnfile_open(staging.c_str(), "wb")
+                 : destHost.fnfile_open(destPath.c_str(), nullptr, 0, "wb"), closeFile);
+    const int destOpenError = errno;
+    Debug_printf("COPY_FILE destination open wb: index=%d path=\"%s\" staging=\"%s\" result=%s errno=%d\n",
+                 destIndex, destFull, staging.c_str(), dest ? "ok" : "failed", destOpenError);
+    if (!dest)
+        RETURN_ERROR_AS_FALSE();
+
+    const auto discardStaging = [&]() {
+        dest.reset();
+        if (destOnSD && fnSDFAT.remove(staging.c_str()).is_error())
+            Debug_printf("COPY_FILE could not remove staging file \"%s\"\n", staging.c_str());
+    };
+
+    char buffer[532];
+    for (long copied = 0; copied < length;)
+    {
+        const size_t requested = std::min<size_t>(sizeof(buffer), length - copied);
+        errno = 0;
+        const size_t count = fnio::fread(buffer, 1, requested, source.get());
+        if (count != requested)
+        {
+            Debug_printf("COPY_FILE read failed: src=\"%s\" offset=%ld expected=%zu read=%zu errno=%d\n",
+                         sourceFull, copied, requested, count, errno);
+            discardStaging();
+            RETURN_ERROR_AS_FALSE();
+        }
+
+        errno = 0;
+        const size_t written = fnio::fwrite(buffer, 1, count, dest.get());
+        if (written != count)
+        {
+            Debug_printf("COPY_FILE write failed: dst=\"%s\" offset=%ld expected=%zu written=%zu errno=%d\n",
+                         destFull, copied, count, written, errno);
+            discardStaging();
+            RETURN_ERROR_AS_FALSE();
+        }
+        copied += count;
+    }
+
+    errno = 0;
+    const int flushResult = destOnSD ? fnio::fflush(dest.get()) : 0;
+    const int flushError = errno;
+    errno = 0;
+    const int destClose = fnio::fclose(dest.release());
+    const int destCloseError = errno;
+    errno = 0;
+    const int sourceClose = fnio::fclose(source.release());
+    if (flushResult != 0 || destClose != 0 || sourceClose != 0)
+    {
+        Debug_printf("COPY_FILE flush/close failed: src=\"%s\" close=%d errno=%d dst=\"%s\" flush=%d errno=%d close=%d errno=%d\n",
+                     sourceFull, sourceClose, errno, destFull, flushResult, flushError,
+                     destClose, destCloseError);
+        discardStaging();
+        RETURN_ERROR_AS_FALSE();
+    }
+
+    if (destOnSD)
+    {
+        const auto stagedSize = static_cast<ssize_t>(fnSDFAT.filesize(staging.c_str()));
+        if (stagedSize != length)
+        {
+            Debug_printf("COPY_FILE staged size mismatch: path=\"%s\" expected=%ld actual=%ld\n",
+                         staging.c_str(), length, static_cast<long>(stagedSize));
+            discardStaging();
+            RETURN_ERROR_AS_FALSE();
+        }
+    }
+
+    if (destOnSD && fnSDFAT.rename(staging.c_str(), destFull).is_error())
+    {
+        // FatFs requires a free destination name for rename.
+        const std::string backup = staging.substr(0, staging.size() - 3) + "bak";
+        if (!fnSDFAT.exists(destFull) || fnSDFAT.is_dir(destFull) ||
+            strcasecmp(backup.c_str(), destFull) == 0 || fnSDFAT.exists(backup.c_str()) ||
+            fnSDFAT.rename(destFull, backup.c_str()).is_error())
+        {
+            Debug_printf("COPY_FILE could not install SD copy or move old file aside: staging=\"%s\" dst=\"%s\" backup=\"%s\"\n",
+                         staging.c_str(), destFull, backup.c_str());
+            discardStaging();
+            RETURN_ERROR_AS_FALSE();
+        }
+        if (fnSDFAT.rename(staging.c_str(), destFull).is_error())
+        {
+            const auto rollback = fnSDFAT.rename(backup.c_str(), destFull);
+            Debug_printf("COPY_FILE could not install SD copy: staging=\"%s\" dst=\"%s\" backup=\"%s\" rollback=%s\n",
+                         staging.c_str(), destFull, backup.c_str(),
+                         rollback.is_success() ? "ok" : "failed, old file remains at backup path");
+            discardStaging();
+            RETURN_ERROR_AS_FALSE();
+        }
+        if (fnSDFAT.remove(backup.c_str()).is_error())
+            Debug_printf("COPY_FILE could not remove SD backup \"%s\"\n", backup.c_str());
+    }
+    Debug_printf("COPY_FILE complete: index=%d->%d bytes=%ld src=\"%s\" dst=\"%s\"\n",
+                 sourceIndex, destIndex, length, sourceFull, destFull);
     RETURN_SUCCESS_AS_TRUE();
 }
 

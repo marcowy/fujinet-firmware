@@ -1548,6 +1548,7 @@ add_test(NAME cassettefskread_tests COMMAND cassettefskread_tests)
 add_executable(cas_audio_tests
     CasAudioTests.cpp
     ${CMAKE_SOURCE_DIR}/lib/media/atari/casAudio.cpp
+    ${CMAKE_SOURCE_DIR}/lib/media/atari/wavTape.cpp
 )
 target_compile_definitions(cas_audio_tests PRIVATE FNIO_IS_STDIO)
 target_include_directories(cas_audio_tests PRIVATE

@@ -66,8 +66,12 @@ const char *file_glyph(const string &filename)
 
 bool is_cassette(const string &filename)
 {
-    return (filename.find(".cas") != string::npos) ||
-           (filename.find(".CAS") != string::npos);
+    const auto name = util_tolower(filename);
+#if defined(BUILD_ATARI) && defined(ESP_PLATFORM)
+    if (name.ends_with(".wav"))
+        return true;
+#endif
+    return name.ends_with(".cas");
 }
 
 /* Describe what is currently in a device slot, e.g. "myhost :: /games/foo.atr (R)"

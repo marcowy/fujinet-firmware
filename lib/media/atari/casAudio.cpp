@@ -1,5 +1,7 @@
 #include "casAudio.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -74,12 +76,64 @@ success_is_true cas_read_audio_track(fnFile *file, uint32_t filesize, CASAudioTr
     RETURN_ERROR_AS_FALSE();
 }
 
-int16_t CASAudioTrack::sample(const uint8_t *frame) const
+int16_t CASAudioTrack::sample(const uint8_t *frame, unsigned channel) const
 {
-    // On an Atari stereo tape, the left channel is audio and the right channel is data.
+    frame += channel * (sample_bits / 8);
     if (sample_bits == 8)
         return (static_cast<int>(frame[0]) - 128) * 256;
     u16le_t pcm;
     std::memcpy(&pcm, frame, sizeof(pcm));
     return static_cast<int16_t>(static_cast<uint16_t>(pcm));
+}
+
+unsigned WAVTapeAudioFilter::input_stride(uint32_t source_rate)
+{
+    // Use an integer decimation ratio and keep the DAC clock in sync with the input.
+    if (source_rate == 48000)
+        return 3;
+    if (source_rate > 24000 && source_rate % 2 == 0)
+        return 2;
+    return 1;
+}
+
+WAVTapeAudioFilter::WAVTapeAudioFilter(uint32_t source_rate)
+{
+    const auto section = [source_rate](float hz, float quality, bool notch) -> Section {
+        constexpr float tau = 6.28318530718f;
+        const float phase = tau * hz / source_rate;
+        const float cosine = std::cos(phase);
+        const float alpha = std::sin(phase) / (2 * quality);
+        const float normalizer = 1 / (1 + alpha);
+        const float outer = notch ? 1 : (1 - cosine) / 2;
+        const float center = notch ? -2 * cosine : 1 - cosine;
+        return {outer * normalizer, center * normalizer, outer * normalizer,
+                -2 * cosine * normalizer, (1 - alpha) * normalizer};
+    };
+    // Two broad notches cover frequency drift in analogue dumps. Low-pass before decimation.
+    _sections[0] = section(3995, 2, true);
+    _sections[1] = section(5327, 2, true);
+    _sections[2] = section(3200, 0.5411961f, false);
+    _sections[3] = section(3200, 1.306563f, false);
+}
+
+void WAVTapeAudioFilter::reset()
+{
+    for (auto &section : _sections)
+        section.z1 = section.z2 = 0;
+}
+
+float WAVTapeAudioFilter::Section::sample(float input)
+{
+    const float output = b0 * input + z1;
+    z1 = b1 * input - a1 * output + z2;
+    z2 = b2 * input - a2 * output;
+    return output;
+}
+
+int16_t WAVTapeAudioFilter::sample(int16_t input)
+{
+    float value = input;
+    for (auto &section : _sections)
+        value = section.sample(value);
+    return static_cast<int16_t>(std::clamp(value, -32768.0f, 32767.0f));
 }
